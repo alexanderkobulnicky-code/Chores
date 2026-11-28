@@ -1004,13 +1004,37 @@ function quotaResetDay(task){
 }
 
 // A schedule is a dated series of rules, not a reinterpretation of old weeks.
-// A one-off bridge extends the open cycle to the new reset day.
+// A weekday change ends the old cycle with an excused short transition.
+// Normal quota cycles always contain seven days.
 function quotaNextReset(day,reset){
   return addDaysKey(day,(reset-dateFromKey(day).getDay()+7)%7);
 }
 
 function ensureQuotaSchedule(task){
-  if(Array.isArray(task.quotaSchedule)&&task.quotaSchedule.length)return false;
+  if(Array.isArray(task.quotaSchedule)&&task.quotaSchedule.length){
+    // Repair the previous release's extended cycles, including saved ones.
+    let changed=false;
+    const rules=task.quotaSchedule;
+    for(let i=0;i<rules.length-1;i++){
+      const old=rules[i],next=rules[i+1];
+      if(!old.bridgeEnd||old.bridgeEnd!==next.start||diffCalendarDays(old.start,old.bridgeEnd)<=7)continue;
+      const start=quotaNextReset(addDaysKey(old.start,1),next.reset);
+      if(start>=next.start)continue;
+      const originalEnd=next.start;
+      old.bridgeEnd=start;
+      old.transition=true;
+      // If the formerly extended period has already ended, its first newly
+      // separated week was not an independent obligation at the time.
+      const first={start,reset:next.reset,target:next.target};
+      if(addDaysKey(start,7)<=localDateKey())first.waiveUntil=addDaysKey(start,7);
+      rules.splice(i+1,0,first);
+      for(const [key,o] of Object.entries(task.quotaWeekOutcomes||{})){
+        if(key>=old.start&&key<originalEnd)delete task.quotaWeekOutcomes[key];
+      }
+      changed=true;
+    }
+    return changed;
+  }
   const created=localDateKey(new Date(task.createdAt||Date.now()));
   const tracking=task.quotaTrackingStartDate||created;
   const reset=quotaResetDay(task),target=quotaConfiguredTarget(task);
@@ -1035,10 +1059,13 @@ function ensureQuotaSchedule(task){
     task.quotaTrackingStartDate=schedule[0].start>created?schedule[0].start:created;
     const start=addDaysKey(lastEnd,1);
     const oldRule=schedule[schedule.length-1];
-    const earliest=addDaysKey(start,7)>addDaysKey(tracking,1)?addDaysKey(start,7):addDaysKey(tracking,1);
-    const next=quotaNextReset(earliest,reset);
-    schedule.push({start,reset:oldRule.reset,target:oldRule.target,bridgeEnd:next});
-    schedule.push({start:next,reset,target});
+    const next=quotaNextReset(start,reset);
+    if(next>start){
+      schedule.push({start,reset:oldRule.reset,target:oldRule.target,bridgeEnd:next,transition:true});
+    }
+    const newRule={start:next,reset,target};
+    if(addDaysKey(next,7)<=tracking)newRule.waiveUntil=quotaNextReset(addDaysKey(tracking,1),reset);
+    schedule.push(newRule);
     // Drop only newly generated, potentially incorrect outcomes after the edit.
     for(const [key,o] of Object.entries(task.quotaWeekOutcomes||{})){
       if(!o||o.weekEnd>=tracking)delete task.quotaWeekOutcomes[key];
@@ -1067,10 +1094,10 @@ function quotaCycle(task,dateKey){
     rule=candidate;
   }
   if(rule.bridgeEnd&&dateKey>=rule.start&&dateKey<rule.bridgeEnd){
-    return {start:rule.start,end:addDaysKey(rule.bridgeEnd,-1),target:rule.target};
+    return {start:rule.start,end:addDaysKey(rule.bridgeEnd,-1),target:rule.target,transition:true};
   }
   const start=weekStartKey(dateKey,rule.reset);
-  return {start,end:addDaysKey(start,6),target:rule.target};
+  return {start,end:addDaysKey(start,6),target:rule.target,waived:Boolean(rule.waiveUntil&&start<rule.waiveUntil)};
 }
 
 function quotaTarget(task,dateKey=localDateKey()){
@@ -1087,17 +1114,25 @@ function quotaWeekEndFromStart(task,weekStart){
 
 function changeQuotaSchedule(task,reset,target,today){
   const cycle=quotaCycle(task,today);
-  const next=quotaNextReset(addDaysKey(cycle.end,1),reset);
+  // Frequency-only edits take effect at the next regular reset. Weekday
+  // edits use the first new boundary inside or after the open old period.
+  const oldReset=quotaResetDay(task);
+  if(reset===oldReset){
+    const next=addDaysKey(cycle.end,1);
+    task.quotaSchedule=task.quotaSchedule.filter(rule=>rule.start<next);
+    task.quotaSchedule.push({start:next,reset,target});
+    return;
+  }
+  const next=quotaNextReset(cycle.start,reset);
   task.quotaSchedule=task.quotaSchedule.filter(rule=>rule.start<cycle.start);
-  if(next>addDaysKey(cycle.end,1)){
+  if(next>cycle.start){
     task.quotaSchedule.push({start:cycle.start,reset:dateFromKey(cycle.start).getDay(),
-      target:cycle.target,bridgeEnd:next});
-  }else{
-    // Preserve a bridge already in progress, if there is one.
-    task.quotaSchedule.push({start:cycle.start,reset:dateFromKey(cycle.start).getDay(),
-      target:cycle.target,...(diffCalendarDays(cycle.start,next)!==7?{bridgeEnd:next}:{})});
+      target:cycle.target,bridgeEnd:next,transition:true});
   }
   task.quotaSchedule.push({start:next,reset,target});
+  for(const key of Object.keys(task.quotaWeekOutcomes||{})){
+    if(key>=cycle.start)delete task.quotaWeekOutcomes[key];
+  }
 }
 
 function quotaEventsInRange(task,startKey,endKey){
@@ -1120,8 +1155,10 @@ function quotaPersonalBest(task,excludeWeekStart=null){
   for(const event of task.quotaEvents||[]){
     if(!event||!/^\d{4}-\d{2}-\d{2}$/.test(String(event.date||"")))continue;
 
-    const weekStart=quotaWeekStart(task,event.date);
-    if(weekStart===excludeWeekStart)continue;
+    const cycle=quotaCycle(task,event.date);
+    const weekStart=cycle.start;
+    if(cycle.transition||diffCalendarDays(cycle.start,cycle.end)!==6||weekStart===excludeWeekStart||
+       event.date<(task.quotaTrackingStartDate||localDateKey(new Date(task.createdAt))))continue;
     const count=(countsByWeek.get(weekStart)||0)+1;
     countsByWeek.set(weekStart,count);
     if(count>best)best=count;
@@ -1146,7 +1183,8 @@ function computedQuotaWeekOutcome(task,weekStart){
   const weekEnd=quotaWeekEndFromStart(task,weekStart);
   const target=quotaTarget(task,weekStart);
   const count=quotaCountInRange(task,weekStart,weekEnd);
-  const excused=quotaWeekFullyExcused(task,weekStart);
+  const cycle=quotaCycle(task,weekStart);
+  const excused=Boolean(cycle.transition||cycle.waived||quotaWeekFullyExcused(task,weekStart));
 
   return{
     weekStart,
@@ -1431,6 +1469,11 @@ function statusAt(task,dateKey,includeSameDay=true){
     const weekEnd=quotaWeekEndFromStart(task,weekStart);
     const target=quotaTarget(task,dateKey);
     const count=quotaCountInRange(task,weekStart,dateKey);
+
+    if(quotaCycle(task,dateKey).transition){
+      return {state:"pending",progress:Math.min(1,count/target),count,target,
+        detail:`${count} recorded · Schedule transition (no quota due)`};
+    }
 
     if(count>=target){
       return{
@@ -2526,6 +2569,7 @@ function render(){
     const weeklyBest=task.type==="quota"?quotaPersonalBest(task):0;
     const newWeeklyBest=task.type==="quota"&&Number(s.count||0)>0&&
       Number(s.count||0)===weeklyBest&&
+      !quotaCycle(task,localDateKey()).transition&&
       Number(s.count||0)>quotaPersonalBest(task,quotaWeekStart(task,localDateKey()));
     const card=document.createElement("article");
 
