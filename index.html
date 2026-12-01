@@ -1770,6 +1770,13 @@ function historyDayStatus(task,day,today,missed){
       return ["missed","!","Missed"];
   }
   if(missed.has(day))return ["missed","!","Missed deadline"];
+  // Carry-forward tasks do not appear in missedEntriesFor(). Mark the
+  // original deadline, not every subsequent day of the same overdue debt.
+  if(task.type!=="daily"&&task.type!=="quota"&&!isExpiringTask(task)){
+    const known=latestCompletionOnOrBefore(task,day);
+    if((known||task.type!=="interval")&&statusAt(task,day,true).state==="due")
+      return ["missed","!","Missed deadline"];
+  }
   return ["","·","No recorded completion / not due"];
 }
 function renderHistoryCalendar(task){
