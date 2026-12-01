@@ -73,6 +73,7 @@ h1{margin:0;font-size:42px;letter-spacing:-.045em}.date{color:var(--muted);font-
 .pause-row-copy{font-size:12px;color:var(--ink)}
 .pause-row-actions{display:flex;gap:6px}
 .small-button{border:1px solid var(--line);border-radius:999px;background:#fff;color:var(--ink);padding:6px 9px;font-size:11px}
+.history-calendar{margin:12px 0}.history-calendar .calendar-toolbar{margin-bottom:6px}.history-calendar .month-button{width:32px;height:32px}.history-day{min-width:0;min-height:42px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;padding:3px;font:inherit;font-size:12px}.history-day b{font-size:12px;line-height:1}.history-day.completed,.history-key.completed{background:var(--done-bg);color:var(--done-slider);border-color:var(--done-border)}.history-day.missed,.history-key.missed{background:var(--overdue-bg);color:var(--overdue-slider);border-color:var(--overdue-border)}.history-day.excused,.history-key.excused{background:var(--paused-bg);color:var(--paused-slider);border-color:var(--paused-border)}.history-day.selected{outline:2px solid var(--ink);outline-offset:-2px}.history-day:disabled{opacity:.3}.history-legend{display:flex;flex-wrap:wrap;gap:5px 9px;align-items:center}.history-key{padding:2px 5px;border:1px solid;border-radius:5px}
 .task-history-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap}
 .task-history-actions .small-button{white-space:nowrap}
 .task-history-actions .small-button:disabled{opacity:.45;cursor:default}
@@ -346,7 +347,7 @@ dialog{background:#fff9eb;color:var(--ink);border:1px solid #b99462}
 </form>
 </dialog>
 
-<dialog id="historyDialog"><div class="modal"><h2 id="historyTitle">Completion history</h2><div class="field"><label for="historyDate">Choose a date</label><input type="date" id="historyDate"></div><p class="fine" id="historyCount"></p><div class="missed-actions"><button type="button" class="small-button" id="historyRecord">Record completion</button><button type="button" class="small-button" id="historyRemove">Remove one completion</button></div><p class="fine">You can correct earlier dates here, even after an acknowledged reminder disappears. Weekly quotas count each occurrence separately.</p><h3>Recent changes</h3><div class="history-activity" id="historyActivity"></div><div class="modal-actions"><button type="button" class="secondary-button" id="historyClose">Close</button></div></div></dialog>
+<dialog id="historyDialog"><div class="modal"><h2 id="historyTitle">Completion history</h2><div class="field"><label for="historyDate">Choose a date</label><input type="date" id="historyDate"></div><div class="history-calendar"><div class="calendar-toolbar"><button type="button" class="month-button" id="historyPrev" aria-label="Previous month">‹</button><strong id="historyMonth"></strong><button type="button" class="month-button" id="historyNext" aria-label="Next month">›</button></div><div class="calendar-grid" id="historyGrid"></div><p class="fine history-legend"><span class="history-key completed">✓ Recorded</span><span class="history-key missed">! Missed</span><span class="history-key excused">E Excused</span><span>· No record / not due</span></p></div><p class="fine" id="historyCount"></p><div class="missed-actions"><button type="button" class="small-button" id="historyRecord">Record completion</button><button type="button" class="small-button" id="historyRemove">Remove one completion</button></div><p class="fine">You can correct earlier dates here, even after an acknowledged reminder disappears. Weekly quotas count each occurrence separately.</p><h3>Recent changes</h3><div class="history-activity" id="historyActivity"></div><div class="modal-actions"><button type="button" class="secondary-button" id="historyClose">Close</button></div></div></dialog>
 <dialog id="todoDialog">
 <form class="modal" id="todoForm">
 <h2 id="todoDialogTitle">Add to-do</h2>
@@ -1755,6 +1756,59 @@ function showArchivedMisses(entries){
   for(const entry of entries)list.appendChild(drawMissedEntry(entry,true));
 }
 let historyTaskId=null;
+let historyCursor=null;
+function historyDayStatus(task,day,today,missed){
+  if(isTaskExcusedOn(task,day))return ["excused","E","Excused"];
+  const count=task.type==="quota"?quotaEventsInRange(task,day,day).length:Number(hasCompletionOn(task,day));
+  if(count)return ["completed",task.type==="quota"?String(count):"✓",count+" recorded"];
+  if(day>=today)return ["","·","Not completed yet"];
+  if(task.type==="daily"){
+    const earliest=(task.completionDates||[])[0];
+    if((earliest&&day>=earliest)||(task.missTrackingStartDate&&day>=task.missTrackingStartDate))
+      return ["missed","!","Missed"];
+  }
+  if(missed.has(day))return ["missed","!","Missed deadline"];
+  return ["","·","No recorded completion / not due"];
+}
+function renderHistoryCalendar(task){
+  const selected=$("historyDate").value,today=localDateKey(),created=localDateKey(new Date(task.createdAt));
+  if(!historyCursor)historyCursor=dateFromKey(selected);
+  const year=historyCursor.getFullYear(),month=historyCursor.getMonth();
+  const first=localDateKey(new Date(year,month,1)),last=localDateKey(new Date(year,month+1,0));
+  $("historyMonth").textContent=new Intl.DateTimeFormat(undefined,{month:"long",year:"numeric"}).format(historyCursor);
+  $("historyPrev").disabled=first<=created.slice(0,7)+"-01";
+  $("historyNext").disabled=last>=today;
+  const grid=$("historyGrid");
+  grid.replaceChildren();
+  for(const name of ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"]){
+    const el=document.createElement("div");el.className="weekday";el.textContent=name;grid.appendChild(el);
+  }
+  for(let i=0;i<new Date(year,month,1).getDay();i++)grid.appendChild(document.createElement("div"));
+  const missed=new Set(missedEntriesFor(task).map(e=>e.date));
+  for(let n=1;n<=new Date(year,month+1,0).getDate();n++){
+    const day=localDateKey(new Date(year,month,n)),button=document.createElement("button");
+    button.type="button";button.className="history-day";
+    button.disabled=day<created||day>today;
+    const [kind,mark,description]=button.disabled?["","","Outside task history"]:historyDayStatus(task,day,today,missed);
+    if(kind)button.classList.add(kind);
+    if(day===selected){button.classList.add("selected");button.setAttribute("aria-current","date");}
+    button.setAttribute("aria-label",prettyDate(day)+": "+description);
+    button.title=description;
+    const number=document.createElement("span");number.textContent=n;
+    const symbol=document.createElement("b");symbol.textContent=mark;
+    button.append(number,symbol);
+    button.addEventListener("click",()=>{$("historyDate").value=day;updateHistoryDialog();});
+    grid.appendChild(button);
+  }
+}
+function moveHistoryMonth(delta){
+  const task=state.tasks.find(t=>t.id===historyTaskId);
+  if(!task||!historyCursor)return;
+  historyCursor=new Date(historyCursor.getFullYear(),historyCursor.getMonth()+delta,1);
+  renderHistoryCalendar(task);
+}
+$("historyPrev").addEventListener("click",()=>moveHistoryMonth(-1));
+$("historyNext").addEventListener("click",()=>moveHistoryMonth(1));
 function openHistory(task,day=null){
   historyTaskId=task.id;
   $("historyTitle").textContent=task.name+" — history";
@@ -1763,6 +1817,7 @@ function openHistory(task,day=null){
   const created=localDateKey(new Date(task.createdAt));
   const yesterday=addDaysKey(localDateKey(),-1);
   $("historyDate").value=day||(created>yesterday?created:yesterday);
+  historyCursor=dateFromKey($("historyDate").value);
   updateHistoryDialog();$("historyDialog").showModal();
 }
 function updateHistoryDialog(){
@@ -1773,14 +1828,15 @@ function updateHistoryDialog(){
   const count=task.type==="quota"?quotaEventsInRange(task,day,day).length:Number(hasCompletionOn(task,day));
   $("historyCount").textContent=count+" completion"+(count===1?"":"s")+" recorded for "+prettyDate(day);
   $("historyRemove").disabled=count===0;
-  $("historyRecord").disabled=day>localDateKey()||day<localDateKey(new Date(task.createdAt))||(task.type!=="quota"&&count>0);
+  $("historyRecord").disabled=day>localDateKey()||day<localDateKey(new Date(task.createdAt))||isTaskExcusedOn(task,day)||(task.type!=="quota"&&count>0);
+  renderHistoryCalendar(task);
   const actions=(task.activityLog||[]).slice(-12).reverse();
   $("historyActivity").textContent=actions.length
     ?actions.map(a=>new Date(a.enteredAt).toLocaleString()+": "+a.action+" — "+prettyDate(a.date)).join("\n")
     :"No changes recorded yet (logging begins with this update).";
 }
 $("historyClose").addEventListener("click",()=>$("historyDialog").close());
-$("historyDate").addEventListener("change",updateHistoryDialog);
+$("historyDate").addEventListener("change",()=>{const day=$("historyDate").value;if(day)historyCursor=dateFromKey(day);updateHistoryDialog();});
 $("historyRecord").addEventListener("click",()=>{
   const task=state.tasks.find(t=>t.id===historyTaskId),day=$("historyDate").value;
   if(task&&confirm('Record "'+task.name+'" for '+prettyDate(day)+'?')){recordOnDate(task,day);updateHistoryDialog();}
@@ -2050,7 +2106,33 @@ function lastGoodDate(task){
   return advanceActiveDays(task,task.lastDoneDate,Number(task.maxDays));
 }
 
+function dailyStreakFromHistory(task,today=localDateKey()){
+  const dates=[...new Set((task.completionDates||[]).filter(d=>d&&d<=today))].sort();
+  const done=new Set(dates);
+  const earliest=dates[0];
+  if(!earliest)return {start:null,days:0,best:0};
+  // Keep an existing older streak anchor if the app predates detailed history.
+  const oldAnchor=task.streakStartDate;
+  const legacyAnchor=oldAnchor&&oldAnchor<earliest?oldAnchor:null;
+  let start=null,days=0,best=0;
+  let day=legacyAnchor||earliest;
+  while(day<=today){
+    if(!isTaskExcusedOn(task,day)){
+      if(done.has(day)||(legacyAnchor&&day<earliest)){
+        if(!start)start=day;
+        days++;
+        best=Math.max(best,days);
+      }else if(day!==today){
+        start=null;days=0;
+      }
+    }
+    day=addDaysKey(day,1);
+  }
+  return {start,days,best};
+}
+
 function currentStreakDays(task){
+  if(task.type==="daily")return dailyStreakFromHistory(task).days;
   if(!task.streakStartDate||status(task).state==="overdue"||(isExpiringTask(task)&&task.type!=="quota"&&missedEntriesFor(task).some(e=>e.date>=task.streakStartDate)))return 0;
   return activeDaysInclusive(task,task.streakStartDate,localDateKey());
 }
@@ -2060,6 +2142,17 @@ function reconcileStreaks(){
   const today=localDateKey();
 
   for(const task of state.tasks){
+    if(task.type==="daily"){
+      const result=dailyStreakFromHistory(task,today);
+      const best=Math.max(Number(task.bestStreakDays||0),result.best);
+      if(task.streakStartDate!==result.start||Number(task.bestStreakDays||0)!==best||task.lastStreakBreak){
+        task.streakStartDate=result.start;
+        task.bestStreakDays=best;
+        task.lastStreakBreak=null;
+        changed=true;
+      }
+      continue;
+    }
     const quotaMiss=task.type==="quota"&&task.streakStartDate
       ?firstMissedQuotaWeekEnd(task,task.streakStartDate)
       :null;
@@ -2093,6 +2186,13 @@ function reconcileStreaks(){
 }
 
 function restoreRecentBreakIfCorrected(task){
+  if(task.type==="daily"){
+    const result=dailyStreakFromHistory(task);
+    task.streakStartDate=result.start;
+    task.bestStreakDays=Math.max(Number(task.bestStreakDays||0),result.best);
+    task.lastStreakBreak=null;
+    return true;
+  }
   const today=localDateKey();
   const broken=task.lastStreakBreak;
 
