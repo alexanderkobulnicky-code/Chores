@@ -1764,6 +1764,8 @@ function historyDayStatus(task,day,today,missed){
   if(day>=today)return ["","·","Not completed yet"];
   if(task.type==="daily"){
     const earliest=(task.completionDates||[])[0];
+    const legacy=task.dailyLegacyHistory;
+    if(legacy&&day>=legacy.start&&day<legacy.end)return ["","·","Older streak record; individual completion unavailable"];
     if((earliest&&day>=earliest)||(task.missTrackingStartDate&&day>=task.missTrackingStartDate))
       return ["missed","!","Missed"];
   }
@@ -2112,13 +2114,13 @@ function dailyStreakFromHistory(task,today=localDateKey()){
   const earliest=dates[0];
   if(!earliest)return {start:null,days:0,best:0};
   // Keep an existing older streak anchor if the app predates detailed history.
-  const oldAnchor=task.streakStartDate;
-  const legacyAnchor=oldAnchor&&oldAnchor<earliest?oldAnchor:null;
+  const legacy=task.dailyLegacyHistory;
+  const legacyAnchor=legacy?.start||null;
   let start=null,days=0,best=0;
-  let day=legacyAnchor||earliest;
+  let day=legacyAnchor&&legacyAnchor<earliest?legacyAnchor:earliest;
   while(day<=today){
     if(!isTaskExcusedOn(task,day)){
-      if(done.has(day)||(legacyAnchor&&day<earliest)){
+      if(done.has(day)||(legacyAnchor&&day>=legacyAnchor&&day<legacy.end)){
         if(!start)start=day;
         days++;
         best=Math.max(best,days);
@@ -2143,6 +2145,13 @@ function reconcileStreaks(){
 
   for(const task of state.tasks){
     if(task.type==="daily"){
+      // Capture any pre-history anchor only once; removing the first actual
+      // completion later must never turn that removed date into legacy history.
+      if(task.dailyLegacyHistory===undefined){
+        const earliest=(task.completionDates||[])[0],anchor=task.streakStartDate;
+        task.dailyLegacyHistory=anchor&&earliest&&anchor<earliest?{start:anchor,end:earliest}:null;
+        changed=true;
+      }
       const result=dailyStreakFromHistory(task,today);
       const best=Math.max(Number(task.bestStreakDays||0),result.best);
       if(task.streakStartDate!==result.start||Number(task.bestStreakDays||0)!==best||task.lastStreakBreak){
@@ -3724,6 +3733,7 @@ form.addEventListener("submit",event=>{
     if(deadlineBehavior==="expire"&&oldType!==type)task.missTrackingStartDate=type==="quota"?addDaysKey(weekStartKey(localDateKey(),quotaResetWeekday),-7):addDaysKey(localDateKey(),-1);
     if(deadlineBehavior==="carry")task.missTrackingStartDate=null;
 
+    if(oldType!==type&&type==="daily")task.dailyLegacyHistory=null;
     if(type==="quota"&&oldType!=="quota"){
       task.quotaTrackingStartDate=localDateKey();
       task.quotaWeekOutcomes={};
